@@ -1,0 +1,45 @@
+--- a/vm/devices/virtio/virtio_vsock/src/connections.rs
++++ b/vm/devices/virtio/virtio_vsock/src/connections.rs
+@@ -504,7 +504,8 @@
+                 self.fwd_cnt.0,
+                 ShutdownFlags::new()
+                     .with_send(true)
+-                    .with_receive(self.socket.is_closed()),
++                    // ya-runtime-vm: the live state, not the last poll.
++                    .with_receive(self.socket.is_hung_up()),
+             )
+         } else {
+             tracing::trace!(bytes_read, "read data from host socket");
+--- a/vm/devices/virtio/virtio_vsock/src/unix_relay.rs
++++ b/vm/devices/virtio/virtio_vsock/src/unix_relay.rs
+@@ -248,6 +248,30 @@
+         self.inner.closed.load(Ordering::Acquire)
+     }
+ 
++    /// ya-runtime-vm: checks now whether the peer closed the socket, for a
++    /// read that just returned EOF. The last completed poll can predate the
++    /// close: readiness cached while data arrived lets the read reach EOF
++    /// without a new poll. The flag then tells a full close (an abort) apart
++    /// from a write shutdown (a half-close). Other platforms keep the cached
++    /// state.
++    pub fn is_hung_up(&self) -> bool {
++        #[cfg(target_os = "linux")]
++        {
++            use nix::poll::PollFd;
++            use nix::poll::PollFlags;
++            use nix::poll::PollTimeout;
++            let mut fds = [PollFd::new(self.inner.socket.as_fd(), PollFlags::empty())];
++            let hung_up = nix::poll::poll(&mut fds, PollTimeout::ZERO).is_ok_and(|n| n > 0)
++                && fds[0]
++                    .revents()
++                    .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR));
++            if hung_up {
++                self.inner.closed.store(true, Ordering::Release);
++            }
++        }
++        self.is_closed()
++    }
++
+     /// Helper to handle WouldBlock errors for reading/writing.
+     fn check_would_block(
+         &self,
