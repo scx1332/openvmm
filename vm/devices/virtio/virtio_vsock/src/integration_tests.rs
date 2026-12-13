@@ -1303,6 +1303,67 @@ async fn guest_send_exercises_ring_buffer(driver: DefaultDriver) {
     );
 }
 
+/// Host closes its socket while the device still buffers guest data for it.
+///
+/// The flush of the buffered data then fails, and the device must drop the connection and reset
+/// it towards the guest.
+///
+/// N.B. Ignored on Windows like `guest_send_exercises_ring_buffer`, which fills the buffer the
+///      same way.
+#[async_test]
+#[cfg_attr(windows, ignore)]
+async fn host_close_with_buffered_guest_data(driver: DefaultDriver) {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut harness = TestHarness::new(&driver, tmp_dir);
+    let mut listener = harness.create_port_listener(5060);
+    harness.enable().await;
+
+    let stream = harness
+        .connect_guest_to_host(&mut listener, 1024, 5060)
+        .await;
+
+    // The host never reads, so the socket buffer fills and the rest stays in the device.
+    const CHUNK_SIZE: usize = 1024;
+    const NUM_CHUNKS: usize = 128;
+    const TOTAL_BYTES: usize = CHUNK_SIZE * NUM_CHUNKS;
+    let chunk = [0x5a_u8; CHUNK_SIZE];
+    for _ in 0..NUM_CHUNKS {
+        let header = harness.guest_header(1024, 5060, Operation::RW, chunk.len() as u32, 0);
+        harness.next_tx_desc = 0;
+        harness.next_data_offset = DATA_BASE;
+        harness.post_tx_packet(&header, &chunk);
+        harness.wait_for_tx_used().await;
+    }
+
+    let (_desc, gpa) = harness.post_rx_buffer(HDR_SIZE + 4096);
+    harness.wait_for_rx_used().await;
+    let hdr = harness.read_header(gpa);
+    let op = hdr.op;
+    assert_eq!(Operation(op), Operation::CREDIT_UPDATE);
+    assert!(
+        hdr.fwd_cnt < TOTAL_BYTES as u32,
+        "some data should have been buffered"
+    );
+
+    drop(stream);
+
+    // Other packets for the connection may come first.
+    for _ in 0..4 {
+        let (_desc, gpa) = harness.post_rx_buffer(HDR_SIZE + 4096);
+        harness.wait_for_rx_used().await;
+        let hdr = harness.read_header(gpa);
+        let op = hdr.op;
+        if Operation(op) == Operation::RST {
+            let dst_port = hdr.dst_port;
+            let src_port = hdr.src_port;
+            assert_eq!(dst_port, 1024);
+            assert_eq!(src_port, 5060);
+            return;
+        }
+    }
+    panic!("no RST for the connection the host closed");
+}
+
 /// Host sends data to the guest through an established connection.
 #[async_test]
 async fn host_send_respects_credit(driver: DefaultDriver) {
