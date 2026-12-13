@@ -1249,6 +1249,38 @@ async fn connect_to_nonexistent_port_gets_rst(driver: DefaultDriver) {
     assert_eq!(dst_port, 1024);
 }
 
+/// Guest sends SHUTDOWN for a connection it requested before the RESPONSE was delivered.
+///
+/// The shutdown cannot be applied to a connection that is not established, so the device must
+/// drop the connection and reset it.
+#[async_test]
+async fn guest_shutdown_before_response_gets_rst(driver: DefaultDriver) {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut harness = TestHarness::new(&driver, tmp_dir);
+    let _listener = harness.create_port_listener(5070);
+    harness.enable().await;
+
+    // No rx buffer is posted yet, so the RESPONSE stays pending.
+    let header = harness.guest_header(1024, 5070, Operation::REQUEST, 0, 0);
+    harness.post_tx_packet(&header, &[]);
+    harness.wait_for_tx_used().await;
+
+    let flags = ShutdownFlags::new().with_send(true).with_receive(true);
+    let header = harness.guest_header(1024, 5070, Operation::SHUTDOWN, 0, flags.into());
+    harness.post_tx_packet(&header, &[]);
+    harness.wait_for_tx_used().await;
+
+    let (_rx_desc, rx_gpa) = harness.post_rx_buffer(HDR_SIZE + 64);
+    harness.wait_for_rx_used().await;
+    let hdr = harness.read_header(rx_gpa);
+    let op = hdr.op;
+    let dst_port = hdr.dst_port;
+    let src_port = hdr.src_port;
+    assert_eq!(Operation(op), Operation::RST);
+    assert_eq!(dst_port, 1024);
+    assert_eq!(src_port, 5070);
+}
+
 /// Multiple simultaneous connections to different ports.
 #[async_test]
 async fn multiple_simultaneous_connections(driver: DefaultDriver) {
